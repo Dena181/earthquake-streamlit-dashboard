@@ -2,46 +2,95 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
-import os
 
-# Konfigurasi halaman
+
+# ==========================================
+# 1. KONFIGURASI HALAMAN
+# ==========================================
+
 st.set_page_config(
-    page_title="Earthquake Monitoring",
+    page_title="Global Earthquake Monitoring",
     page_icon="🌍",
     layout="wide"
 )
 
-# Koneksi Supabase
-try:
+st.title("🌍 Global Earthquake Monitoring Dashboard")
+st.caption(
+    "Pemantauan data gempa bumi menggunakan USGS API dan Supabase"
+)
+
+
+# ==========================================
+# 2. KONEKSI DATABASE SUPABASE
+# ==========================================
+
+@st.cache_resource
+def get_connection():
+
     connection_url = URL.create(
         drivername="postgresql+psycopg2",
-        username=os.environ["SUPABASE_USER"],
-        password=os.environ["SUPABASE_PASSWORD"],
-        host=os.environ["SUPABASE_HOST"],
-        port=int(os.environ["SUPABASE_PORT"]),
-        database=os.environ["SUPABASE_DB"]
+        username=st.secrets["SUPABASE_USER"],
+        password=st.secrets["SUPABASE_PASSWORD"],
+        host=st.secrets["SUPABASE_HOST"],
+        port=int(st.secrets["SUPABASE_PORT"]),
+        database=st.secrets["SUPABASE_DB"],
+        query={"sslmode": "require"}
     )
 
     engine = create_engine(connection_url)
 
-    # Mengambil data gempa
-    df = pd.read_sql(
-        text("SELECT * FROM public.earthquakes_clean"),
-        engine
-    )
+    return engine
 
-    df_summary = pd.read_sql(
-        text("SELECT * FROM public.earthquakes_summary"),
-        engine
-    )
+
+# ==========================================
+# 3. MENGAMBIL DATA DARI SUPABASE
+# ==========================================
+
+@st.cache_data(ttl=60)
+def load_data():
+
+    engine = get_connection()
+
+    query = """
+        SELECT
+            id,
+            magnitude,
+            place,
+            event_time,
+            longitude,
+            latitude,
+            depth_km,
+            magnitude_type,
+            alert,
+            tsunami,
+            significance,
+            event_type
+        FROM public.earthquakes_clean
+        ORDER BY event_time DESC
+    """
+
+    with engine.connect() as conn:
+        df = pd.read_sql(text(query), conn)
+
+    return df
+
+
+try:
+    df = load_data()
 
 except Exception as e:
-    st.error(f"Gagal mengambil data dari Supabase: {e}")
+    st.error("Gagal menghubungkan ke database Supabase.")
+    st.exception(e)
     st.stop()
 
-# Mengolah data
+
+# ==========================================
+# 4. DATA PREPROCESSING
+# ==========================================
+
 df["magnitude"] = pd.to_numeric(
     df["magnitude"], errors="coerce"
 )
@@ -50,15 +99,60 @@ df["depth_km"] = pd.to_numeric(
     df["depth_km"], errors="coerce"
 )
 
+df["longitude"] = pd.to_numeric(
+    df["longitude"], errors="coerce"
+)
+
+df["latitude"] = pd.to_numeric(
+    df["latitude"], errors="coerce"
+)
+
 df["place"] = df["place"].fillna("Unknown")
 
-# Filter dashboard
+
+# Membuat kategori magnitudo
+
+def categorize_magnitude(magnitude):
+
+    if pd.isna(magnitude):
+        return None
+
+    elif magnitude < 3:
+        return "Minor"
+
+    elif magnitude < 4:
+        return "Light"
+
+    elif magnitude < 5:
+        return "Moderate"
+
+    else:
+        return "Strong"
+
+
+df["magnitude_category"] = df["magnitude"].apply(
+    categorize_magnitude
+)
+
+
+# Mengubah waktu menjadi format datetime
+
+df["event_time"] = pd.to_datetime(
+    df["event_time"],
+    errors="coerce",
+    utc=True
+)
+
+
+# ==========================================
+# 5. FILTER DAN SEARCH
+# ==========================================
+
 st.sidebar.header("Filter Data")
 
 categories = ["All"] + sorted(
     df["magnitude_category"]
     .dropna()
-    .astype(str)
     .unique()
     .tolist()
 )
@@ -68,133 +162,258 @@ selected_category = st.sidebar.selectbox(
     categories
 )
 
-# Search lokasi
 search_place = st.sidebar.text_input(
     "Search Location",
     placeholder="Contoh: Alaska, Japan, Indonesia"
 )
 
-# Filter data
+# Filter berdasarkan kategori
+
 filtered = df.copy()
 
 if selected_category != "All":
+
     filtered = filtered[
-        filtered["magnitude_category"].astype(str)
-        == selected_category
-    ]
+        filtered["magnitude_category"] == selected_category
+    ].copy()
+
+
+# Search berdasarkan lokasi
 
 if search_place:
+
     filtered = filtered[
         filtered["place"].str.contains(
             search_place,
             case=False,
             na=False
         )
-    ]
+    ].copy()
 
-# Judul dashboard
-st.title("🌍 Global Earthquake Monitoring Dashboard")
-st.caption(
-    "Pemantauan data gempa bumi menggunakan USGS API dan Supabase"
+
+st.sidebar.markdown("---")
+st.sidebar.write(
+    f"Total data ditemukan: {len(filtered)}"
 )
 
-# Statistik
+
+# ==========================================
+# 6. STATISTIK GEMPA
+# ==========================================
+
 st.header("Earthquake Statistics")
 
-col1, col2, col3, col4 = st.columns(4)
+if len(filtered) > 0:
 
-total = len(filtered)
+    total_events = len(filtered)
 
-average = (
-    filtered["magnitude"].mean()
-    if total > 0 else 0
-)
+    average_magnitude = filtered["magnitude"].mean()
 
-maximum = (
-    filtered["magnitude"].max()
-    if total > 0 else 0
-)
+    maximum_magnitude = filtered["magnitude"].max()
 
-tsunami = (
-    filtered["tsunami"].fillna(0).astype(int).sum()
-    if total > 0 else 0
-)
-
-col1.metric("Total Events", total)
-col2.metric("Average Magnitude", f"{average:.2f}")
-col3.metric("Maximum Magnitude", f"{maximum:.2f}")
-col4.metric("Tsunami Alerts", tsunami)
-
-st.divider()
-
-# Distribusi magnitudo
-st.header("Magnitude Distribution")
-
-if not filtered.empty:
-    fig1 = px.histogram(
-        filtered,
-        x="magnitude",
-        color="magnitude_category",
-        title="Earthquake by Magnitude",
-        nbins=20
-    )
-    st.plotly_chart(fig1, use_container_width=True)
-
-    # Distribusi kedalaman
-    st.header("Depth Distribution")
-
-    fig2 = px.histogram(
-        filtered,
-        x="depth_km",
-        title="Earthquake by Depth",
-        nbins=20
-    )
-    st.plotly_chart(fig2, use_container_width=True)
-
-    # Peta lokasi gempa
-    st.header("Earthquake Location Map")
-
-    map_data = filtered.dropna(
-        subset=["latitude", "longitude"]
-    ).copy()
-
-    if not map_data.empty:
-        fig3 = px.scatter_geo(
-            map_data,
-            lat="latitude",
-            lon="longitude",
-            color="magnitude_category",
-            size="magnitude",
-            hover_name="place",
-            hover_data=["magnitude", "depth_km"],
-            title="Global Earthquake Locations"
-        )
-
-        st.plotly_chart(
-            fig3,
-            use_container_width=True
-        )
-
-    # Tabel data
-    st.header("Earthquake Data")
-
-    st.dataframe(
-        filtered,
-        use_container_width=True,
-        hide_index=True
+    tsunami_alerts = (
+        pd.to_numeric(
+            filtered["tsunami"], errors="coerce"
+        ).fillna(0).sum()
     )
 
 else:
-    st.warning("Tidak ada data gempa yang sesuai dengan filter.")
 
-# Ringkasan kategori
-st.header("Earthquake Summary")
+    total_events = 0
+    average_magnitude = 0
+    maximum_magnitude = 0
+    tsunami_alerts = 0
 
-if not df_summary.empty:
+
+col1, col2, col3, col4 = st.columns(4)
+
+col1.metric(
+    "Total Events",
+    f"{total_events:,}"
+)
+
+col2.metric(
+    "Average Magnitude",
+    f"{average_magnitude:.2f}"
+)
+
+col3.metric(
+    "Maximum Magnitude",
+    f"{maximum_magnitude:.2f}"
+)
+
+col4.metric(
+    "Tsunami Alerts",
+    f"{int(tsunami_alerts)}"
+)
+
+
+st.divider()
+
+
+# ==========================================
+# 7. DISTRIBUSI MAGNITUDO
+# ==========================================
+
+st.header("Magnitude Distribution")
+
+if not filtered.empty:
+
+    category_count = (
+        filtered["magnitude_category"]
+        .value_counts()
+        .reindex(
+            ["Minor", "Light", "Moderate", "Strong"],
+            fill_value=0
+        )
+        .reset_index()
+    )
+
+    category_count.columns = [
+        "Magnitude Category",
+        "Total Events"
+    ]
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        st.subheader("Earthquake by Magnitude Category")
+
+        fig_category = px.bar(
+            category_count,
+            x="Magnitude Category",
+            y="Total Events",
+            color="Magnitude Category",
+            text="Total Events",
+            title="Earthquake Category Distribution"
+        )
+
+        st.plotly_chart(
+            fig_category,
+            use_container_width=True
+        )
+
+    with col2:
+
+        st.subheader("Magnitude Distribution")
+
+        fig_hist = px.histogram(
+            filtered,
+            x="magnitude",
+            nbins=20,
+            title="Earthquake Magnitude Frequency",
+            labels={
+                "magnitude": "Magnitude",
+                "count": "Total Events"
+            }
+        )
+
+        st.plotly_chart(
+            fig_hist,
+            use_container_width=True
+        )
+
+else:
+
+    st.info("Tidak ada data untuk ditampilkan.")
+
+
+st.divider()
+
+
+# ==========================================
+# 8. PETA PERSEBARAN GEMPA
+# ==========================================
+
+st.header("Earthquake Location Map")
+
+map_data = filtered.dropna(
+    subset=["latitude", "longitude"]
+)
+
+if not map_data.empty:
+
+    fig_map = px.scatter_geo(
+        map_data,
+        lat="latitude",
+        lon="longitude",
+        color="magnitude_category",
+        size="magnitude",
+        hover_name="place",
+        hover_data=[
+            "magnitude",
+            "depth_km",
+            "event_time"
+        ],
+        projection="natural earth",
+        title="Global Earthquake Distribution"
+    )
+
+    st.plotly_chart(
+        fig_map,
+        use_container_width=True
+    )
+
+else:
+
+    st.info("Tidak ada koordinat gempa yang tersedia.")
+
+
+st.divider()
+
+
+# ==========================================
+# 9. TABEL DATA GEMPA
+# ==========================================
+
+st.header("Earthquake Data")
+
+if not filtered.empty:
+
+    display_columns = [
+        "id",
+        "magnitude",
+        "magnitude_category",
+        "place",
+        "event_time",
+        "depth_km",
+        "latitude",
+        "longitude",
+        "tsunami"
+    ]
+
     st.dataframe(
-        df_summary,
+        filtered[display_columns],
         use_container_width=True,
         hide_index=True
     )
 
-st.caption("Data bersumber dari USGS Earthquake API.")
+    # Download data
+
+    csv = filtered.to_csv(
+        index=False
+    ).encode("utf-8")
+
+    st.download_button(
+        label="Download Data CSV",
+        data=csv,
+        file_name="earthquake_data.csv",
+        mime="text/csv"
+    )
+
+else:
+
+    st.warning("Data gempa tidak ditemukan.")
+
+
+# ==========================================
+# 10. FOOTER
+# ==========================================
+
+st.divider()
+
+st.caption(
+    "Global Earthquake Monitoring Dashboard | "
+    "Data Source: USGS API | Database: Supabase"
+)
